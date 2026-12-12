@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { agentTools, readBlob, zoektSearch } from './agent';
 import { turnUsage } from './chat';
+import { QuerySyntaxError, gitSearch, parseGitQuery } from './codesearch';
 import { db } from './db';
 import { env } from './env';
 import { REVOKED, checkAccess, repoDir, syncPending, syncRepo } from './repos';
@@ -10,7 +11,7 @@ import { workspaceLlm } from './settings';
 
 /*
  * Read-only queries over a workspace's indexed code. No transport here: /mcp (and a future REST API) only adapt them.
- * Every answer is about one repo at its top synced branch, the one Zoekt indexes, and says which commit it read.
+ * Every answer is about one repo at its top synced branch (the one Zoekt indexes, when it runs) and says which commit it read.
  */
 
 export type ErrorCode = 'UNAUTHORIZED' | 'PROJECT_NOT_FOUND' | 'FILE_NOT_FOUND' | 'RATE_LIMITED' | 'INDEX_UNAVAILABLE' | 'INVALID_INPUT' | 'INTERNAL';
@@ -94,21 +95,43 @@ export async function listProjects({ workspaceId }: Scope) {
 	};
 }
 
-/** Zoekt query (its own syntax) on the repo's index, most relevant first. */
+const SEARCH_TIMEOUT_MS = 10_000;
+
+const snippet = (text: string) => (text.length > MAX_SNIPPET ? `${text.slice(0, MAX_SNIPPET)}…` : text);
+
+/**
+ * Zoekt query (its own syntax) on the repo's index, most relevant first. Without Zoekt (GREP_BACKEND=git, the default,
+ * or no shard yet) the same query goes to git grep on the indexed commit: a subset of the syntax, hits in path order.
+ * `backend` says which one answered.
+ */
 export async function searchCode(scope: Scope, input: { project: string; repo?: string; query: string; limit?: number }) {
 	const t = await target(scope, input.project, input.repo);
-	if (env.GREP_BACKEND !== 'zoekt') throw new QueryError('INDEX_UNAVAILABLE', 'busca indisponível: esta instância roda sem Zoekt (GREP_BACKEND=git)');
-	// ponytail: Zoekt re-indexes right after a sync lands; for those seconds hits can come from the previous commit.
-	const out = await zoektSearch(t.id, input.query).catch((e: Error) => {
-		throw new QueryError('INVALID_INPUT', `query recusada pelo Zoekt: ${e.message}`);
-	});
-	if (out === null) throw new QueryError('INDEX_UNAVAILABLE', `${t.indexed.repo} ainda não tem índice de busca; tente de novo em instantes.`);
 	const limit = Math.min(input.limit ?? 20, MAX_SEARCH_RESULTS);
-	const hits = out.split('\n').flatMap((l) => {
-		const m = /^(.+?):(\d+):(.*)$/.exec(l);
-		return m ? [{ path: m[1]!, line: Number(m[2]), snippet: m[3]!.length > MAX_SNIPPET ? `${m[3]!.slice(0, MAX_SNIPPET)}…` : m[3]! }] : [];
+	if (env.GREP_BACKEND === 'zoekt') {
+		// ponytail: Zoekt re-indexes right after a sync lands; for those seconds hits can come from the previous commit.
+		const out = await zoektSearch(t.id, input.query).catch((e: Error) => {
+			throw new QueryError('INVALID_INPUT', `query recusada pelo Zoekt: ${e.message}`);
+		});
+		if (out !== null) {
+			const hits = out.split('\n').flatMap((l) => {
+				const m = /^(.+?):(\d+):(.*)$/.exec(l);
+				return m ? [{ path: m[1]!, line: Number(m[2]), snippet: snippet(m[3]!) }] : [];
+			});
+			return { ...t.indexed, backend: 'zoekt' as const, results: hits.slice(0, limit), truncated: hits.length > limit };
+		}
+		// No shard yet (first sync still indexing): git grep reads the same commit.
+	}
+	// One extra hit tells whether there is more than `limit`.
+	const grep = async () => gitSearch(t.root, t.indexed.indexedSha, parseGitQuery(input.query), limit + 1, SEARCH_TIMEOUT_MS);
+	const { hits, timedOut } = await grep().catch((e: unknown) => {
+		throw e instanceof QuerySyntaxError ? new QueryError('INVALID_INPUT', `query recusada pela busca sem Zoekt: ${e.message}`) : e;
 	});
-	return { ...t.indexed, results: hits.slice(0, limit), truncated: hits.length > limit };
+	return {
+		...t.indexed,
+		backend: 'git' as const,
+		results: hits.slice(0, limit).map((h) => ({ path: h.path, line: h.line, snippet: snippet(h.text) })),
+		truncated: timedOut || hits.length > limit,
+	};
 }
 
 /** Lines of a file at the indexed commit, at most MAX_READ_LINES per call; `truncated` when less than asked came back. */

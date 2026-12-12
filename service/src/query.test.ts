@@ -47,6 +47,9 @@ async function workspaceWithRepo(name: string, { twoRepos = false } = {}) {
 	const work = path.join(base, `work-${app.id}`);
 	await mkdir(path.join(work, 'src'), { recursive: true });
 	await writeFile(path.join(work, 'src', 'a.ts'), 'export const a = 1;\n');
+	await writeFile(path.join(work, 'src', 'cart.ts'), 'export function cartTotal(items: number[]) {\n\treturn items.reduce((s, i) => s + i, 0);\n}\n');
+	await writeFile(path.join(work, 'src', 'cart.test.ts'), "import { cartTotal } from './cart';\ntest('total', () => cartTotal([1]));\n");
+	await writeFile(path.join(work, 'src', 'util.py'), 'def cart_total(items):\n    return sum(items)\n');
 	await writeFile(path.join(work, 'big.txt'), Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
 	const id = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
 	await git(work, ['init', '--quiet']);
@@ -112,7 +115,7 @@ test('read_file: at most MAX_READ_LINES per call, truncated only when less than 
 	}
 });
 
-test('repo is required when the project has more than one; search without a Zoekt index is unavailable', async () => {
+test('repo is required when the project has more than one', async () => {
 	const { workspace, project } = await workspaceWithRepo('two', { twoRepos: true });
 	try {
 		const scope = { workspaceId: workspace.id };
@@ -121,7 +124,7 @@ test('repo is required when the project has more than one; search without a Zoek
 		expect(await code(readFile(scope, { project: project.id, repo: 'ACME/App', path: 'src/a.ts' }))).toBe('ok');
 		// acme/lib has no synced branch.
 		expect(await code(readFile(scope, { project: project.id, repo: 'acme/lib', path: 'src/a.ts' }))).toBe('INDEX_UNAVAILABLE');
-		expect(await code(searchCode(scope, { project: project.id, repo: 'acme/app', query: 'a' }))).toBe('INDEX_UNAVAILABLE');
+		expect(await code(searchCode(scope, { project: project.id, repo: 'acme/lib', query: 'a' }))).toBe('INDEX_UNAVAILABLE');
 		const [listed] = (await listProjects(scope)).projects;
 		expect(listed?.repos.map((r) => r.indexedSha === null)).toEqual([false, true]);
 	} finally {
@@ -135,4 +138,61 @@ test('citations: only the asked repo, line ranges, deduplicated', () => {
 		{ path: 'src/cart.ts', startLine: 10, endLine: 24 },
 		{ path: 'x.go', startLine: 7, endLine: 7 },
 	]);
+});
+
+test('search_code without Zoekt: git grep on the indexed commit, with the Zoekt subset', async () => {
+	const { workspace, project, sha } = await workspaceWithRepo('search');
+	const backend = env.GREP_BACKEND;
+	env.GREP_BACKEND = 'git';
+	try {
+		const search = (query: string, limit?: number) => searchCode({ workspaceId: workspace.id }, { project: project.id, query, limit });
+		const paths = async (query: string) => (await search(query)).results.map((r) => `${r.path}:${r.line}`);
+
+		expect(await search('cartTotal')).toMatchObject({
+			indexedSha: sha,
+			backend: 'git',
+			truncated: false,
+			results: [
+				{ path: 'src/cart.test.ts', line: 1, snippet: "import { cartTotal } from './cart';" },
+				{ path: 'src/cart.test.ts', line: 2 },
+				{ path: 'src/cart.ts', line: 1, snippet: 'export function cartTotal(items: number[]) {' },
+			],
+		});
+		// case:auto: lowercase query ignores case, an uppercase letter makes it exact.
+		expect(await paths('carttotal')).toHaveLength(3);
+		expect(await paths('CARTTOTAL')).toEqual([]);
+		expect(await paths('case:no CARTTOTAL')).toHaveLength(3);
+		// Path filters, lang and regex.
+		expect(await paths('cartTotal -f:test')).toEqual(['src/cart.ts:1']);
+		expect(await paths('cart_?total f:\\.py$')).toEqual(['src/util.py:1']);
+		expect(await paths('lang:python items')).toEqual(['src/util.py:1', 'src/util.py:2']);
+		expect(await paths('reduce\\(\\(s,')).toEqual(['src/cart.ts:2']);
+		expect(await paths('"s, i"')).toEqual(['src/cart.ts:2']);
+		// Several atoms: files that match all of them, as in Zoekt.
+		expect(await paths('import test')).toEqual(['src/cart.test.ts:1', 'src/cart.test.ts:2']);
+		expect(await paths('nada-aqui')).toEqual([]);
+		// limit and truncated.
+		const one = await search('line', 1);
+		expect(one.results).toHaveLength(1);
+		expect(one.truncated).toBe(true);
+		// A query starting with "-" is a pattern, never a git flag.
+		for (const q of ['-f:', 'lang:cobol x', '-cart', 'cart or total', 'sym:cart', 'f:src', '(unclosed', '"open'])
+			expect(await code(search(q))).toBe('INVALID_INPUT');
+	} finally {
+		env.GREP_BACKEND = backend;
+		await db.workspace.delete({ where: { id: workspace.id } });
+	}
+});
+
+test('search_code with GREP_BACKEND=zoekt and no shard yet falls back to git grep', async () => {
+	const { workspace, project } = await workspaceWithRepo('no-shard');
+	const backend = env.GREP_BACKEND;
+	env.GREP_BACKEND = 'zoekt';
+	try {
+		const out = await searchCode({ workspaceId: workspace.id }, { project: project.id, query: 'export const a' });
+		expect(out).toMatchObject({ backend: 'git', results: [{ path: 'src/a.ts', line: 1 }] });
+	} finally {
+		env.GREP_BACKEND = backend;
+		await db.workspace.delete({ where: { id: workspace.id } });
+	}
 });

@@ -257,11 +257,11 @@ Todas leem **um repositório** na branch de maior prioridade sincronizada (a que
 | Tool            | Entrada                                              | Saída (além de `repo`, `branch`, `indexedSha`, `indexedAt`)                  |
 | --------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `list_projects` | —                                                    | `projects: [{ id, name, repos: [{ repo, branch, indexedSha, indexedAt }] }]` |
-| `search_code`   | `project`, `repo?`, `query`, `limit?` (20, máx. 100) | `results: [{ path, line, snippet }]`, `truncated`                            |
+| `search_code`   | `project`, `repo?`, `query`, `limit?` (20, máx. 100) | `backend`, `results: [{ path, line, snippet }]`, `truncated`                 |
 | `read_file`     | `project`, `repo?`, `path`, `startLine?`, `endLine?` | `path`, `startLine`, `endLine`, `totalLines`, `content`, `truncated`         |
 | `ask`           | `project`, `repo?`, `question`                       | `answer`, `citations: [{ path, startLine, endLine }]`                        |
 
-- **`search_code`** usa a [sintaxe de query do Zoekt](https://github.com/sourcegraph/zoekt/blob/main/doc/query_syntax.md) (`f:`, `lang:`, `case:yes`, regex, `-f:test`...). Precisa de `GREP_BACKEND=zoekt`; sem índice, responde `INDEX_UNAVAILABLE`.
+- **`search_code`** usa a [sintaxe de query do Zoekt](https://github.com/sourcegraph/zoekt/blob/main/doc/query_syntax.md) (`f:`, `lang:`, `case:yes`, regex, `-f:test`...). Com `GREP_BACKEND=zoekt`, os resultados vêm ordenados por relevância (`backend: "zoekt"`). Na configuração padrão (`GREP_BACKEND=git`), e enquanto o repo ainda não tem índice, a busca usa `git grep -P` no commit indexado (`backend: "git"`), com resultados em ordem de caminho. Esse modo aceita um subconjunto da sintaxe: regex (PCRE), `"trecho entre aspas"`, `f:`/`file:`, `-f:`, `lang:` (linguagens comuns, por extensão), `case:yes|no|auto` e vários termos (o arquivo precisa ter todos). `or`, negação de conteúdo (`-termo`), `sym:` e uma query só com filtros de caminho respondem `INVALID_INPUT`.
 - **`read_file`** devolve até 400 linhas por chamada. `truncated: true` quer dizer que veio menos do que o pedido; continue com `startLine = endLine + 1`. Só lê arquivos do commit indexado: `../`, caminhos absolutos e symlinks não alcançam o disco do servidor.
 - **`ask`** roda o agente só com as ferramentas de código (`glob`, `grep`, `read_file`), sem docs, Jira nem APIs, em até 15 passos. Toda afirmação vem citada; sem evidência, a resposta diz que não encontrou. É a única tool com custo de LLM: usa o modelo do workspace e entra no teto `MAX_DAILY_COST_USD` e na página **Uso** (origem "MCP").
 
@@ -277,6 +277,7 @@ Exemplo de `search_code`:
 	"branch": "main",
 	"indexedSha": "3f9c2ab4e1d07c5b9a8f6e2d1c0b9a8f7e6d5c4b",
 	"indexedAt": "2026-10-28T14:02:11.000Z",
+	"backend": "zoekt",
 	"results": [
 		{ "path": "src/cart/total.ts", "line": 10, "snippet": "export function calcTotal(items: Item[]) {" },
 		{ "path": "src/cart/total.test.ts", "line": 3, "snippet": "import { calcTotal } from './total';" }
@@ -336,8 +337,8 @@ Erro de tool volta com `isError: true` e o texto `{"error": "<código>", "messag
 | `PROJECT_NOT_FOUND` | Projeto inexistente ou de outro workspace (indistinguíveis, de propósito)                   |
 | `FILE_NOT_FOUND`    | Caminho que não é arquivo no commit indexado                                                |
 | `RATE_LIMITED`      | Acima de 60 chamadas/min por chave, 5 `ask`/min por chave, ou teto diário de gasto atingido |
-| `INDEX_UNAVAILABLE` | Repo ainda não sincronizado, sem acesso no GitHub, ou sem índice Zoekt                      |
-| `INVALID_INPUT`     | `repo` ausente ou fora do projeto, intervalo de linhas inválido, query recusada pelo Zoekt  |
+| `INDEX_UNAVAILABLE` | Repo ainda não sincronizado ou sem acesso no GitHub                                         |
+| `INVALID_INPUT`     | `repo` ausente ou fora do projeto, intervalo de linhas inválido, query recusada pela busca  |
 | `INTERNAL`          | Falha inesperada (detalhe só no log do servidor)                                            |
 
 Cada chamada grava uma linha em `McpCall`: chave, tool, projeto, duração, sucesso ou código de erro, e tokens e custo no `ask`. Nunca a entrada nem a resposta.
