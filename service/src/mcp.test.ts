@@ -90,6 +90,26 @@ test('rate limit: per key, lower for ask, spend cap on ask; limited calls are lo
 	}
 });
 
+test('rate limit: a parallel burst of one key never passes the limit', async () => {
+	const a = await member();
+	try {
+		const key = await db.apiKey.create({ data: { userId: a.user.id, workspaceId: a.workspaceId, name: 'k', keyHash: sha256(crypto.randomUUID()), prefix: 'stk_' } });
+		const k = { id: key.id, workspaceId: a.workspaceId };
+		const burst = (n: number, tool: string) =>
+			Promise.all(Array.from({ length: n }, () => logged(k, tool, 'p1', async () => ({ output: 'ok' })).then(() => 'ok', (e: { code?: string }) => e.code)));
+
+		const asks = await burst(MAX_ASKS_PER_MINUTE * 3, 'ask');
+		expect(asks.filter((r) => r === 'ok')).toHaveLength(MAX_ASKS_PER_MINUTE);
+		expect(asks.filter((r) => r === 'RATE_LIMITED')).toHaveLength(MAX_ASKS_PER_MINUTE * 2);
+
+		const reads = await burst(MAX_CALLS_PER_MINUTE * 2, 'read_file');
+		expect(reads.filter((r) => r === 'ok')).toHaveLength(MAX_CALLS_PER_MINUTE - MAX_ASKS_PER_MINUTE);
+		expect(await db.mcpCall.count({ where: { keyId: key.id, errorCode: null } })).toBe(MAX_CALLS_PER_MINUTE);
+	} finally {
+		await cleanup(a);
+	}
+});
+
 test('logged: one row per call with outcome and duration, no content', async () => {
 	const a = await member();
 	try {
