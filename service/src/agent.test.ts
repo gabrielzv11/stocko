@@ -11,9 +11,16 @@ process.env.GITHUB_APP_SLUG ||= 'test';
 process.env.GITHUB_APP_PRIVATE_KEY ||= '-----BEGIN PRIVATE KEY-----test';
 process.env.OPENROUTER_API_KEY ||= 'test';
 
-const base = await mkdtemp(path.join(tmpdir(), 'stocko-'));
-process.env.REPOS_DIR = base;
+const base = await mkdtemp(path.join(tmpdir(), 'stocko-agent-'));
 afterAll(() => rm(base, { recursive: true, force: true }));
+// bun test roda todos os arquivos num processo só: se outro teste importou ./env antes, process.env.REPOS_DIR
+// não é mais lido e repoDir() apontaria para o diretório temporário (já apagado) desse outro teste.
+const { env } = await import('./env');
+const prevReposDir = env.REPOS_DIR;
+env.REPOS_DIR = base;
+afterAll(() => {
+	env.REPOS_DIR = prevReposDir;
+});
 
 let sha = '';
 let devSha = '';
