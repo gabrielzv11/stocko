@@ -41,7 +41,7 @@ function server(key: Key) {
 	s.registerTool(
 		'search_code',
 		{
-			description: `Busca no código indexado com a sintaxe de query do Zoekt (regex, "f:caminho", "lang:go", "case:yes", "-f:test"...). Resultados mais relevantes primeiro: path, linha e trecho. Máx. ${MAX_SEARCH_RESULTS}.`,
+			description: `Busca no código indexado com a sintaxe de query do Zoekt (regex, "f:caminho", "lang:go", "case:yes", "-f:test"...): path, linha e trecho. Máx. ${MAX_SEARCH_RESULTS}. backend diz quem respondeu: "zoekt" (mais relevantes primeiro) ou "git" (git grep, em ordem de caminho; aceita regex, "aspas", f:, -f:, lang: e case:, sem "or", negação de conteúdo nem sym:).`,
 			inputSchema: { project, repo, query: z.string().min(1).max(1000), limit: z.number().int().min(1).max(MAX_SEARCH_RESULTS).default(20) },
 			annotations: readOnly,
 		},
