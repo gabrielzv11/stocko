@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { randomToken, requireAuth, sha256, type AuthVars } from './auth';
 import { spendCapError, type turnUsage } from './chat';
 import { db } from './db';
+import type { Prisma } from './generated/prisma/client';
 import { QueryError } from './query';
 
 export const MAX_CALLS_PER_MINUTE = 60;
@@ -24,27 +25,45 @@ export async function authenticate(authorization: string | undefined): Promise<K
 }
 
 /** Why `key` can't call `tool` now, or null. Counts McpCall rows, in-flight ones included: no in-memory state. */
-// ponytail: check-then-insert isn't atomic; a parallel burst can pass the limit by its own size.
 export async function rateLimitError(key: Key, tool: string) {
+	return (await callLimitError(key, tool)) ?? (tool === 'ask' ? spendCapError(key.workspaceId) : null);
+}
+
+/** The per-key call limits alone: what has to be atomic with the insert. */
+async function callLimitError(key: Key, tool: string, tx: Prisma.TransactionClient = db) {
 	const recent = { keyId: key.id, createdAt: { gte: new Date(Date.now() - 60_000) }, OR: [{ errorCode: null }, { errorCode: { not: 'RATE_LIMITED' } }] };
-	const [calls, asks] = await Promise.all([db.mcpCall.count({ where: recent }), tool === 'ask' ? db.mcpCall.count({ where: { ...recent, tool } }) : 0]);
+	const [calls, asks] = await Promise.all([tx.mcpCall.count({ where: recent }), tool === 'ask' ? tx.mcpCall.count({ where: { ...recent, tool } }) : 0]);
 	if (calls >= MAX_CALLS_PER_MINUTE) return `Limite de ${MAX_CALLS_PER_MINUTE} chamadas por minuto por chave; aguarde.`;
-	if (tool !== 'ask') return null;
-	if (asks >= MAX_ASKS_PER_MINUTE) return `Limite de ${MAX_ASKS_PER_MINUTE} chamadas de ask por minuto por chave; aguarde.`;
-	return spendCapError(key.workspaceId);
+	if (tool === 'ask' && asks >= MAX_ASKS_PER_MINUTE) return `Limite de ${MAX_ASKS_PER_MINUTE} chamadas de ask por minuto por chave; aguarde.`;
+	return null;
+}
+
+/** Namespace of the per-key advisory lock (first int4 of pg_advisory_xact_lock), so it can't collide with other locks. */
+const RATE_LIMIT_LOCK = 0x5354_4b52; // 'STKR'
+
+/**
+ * Checks the call limits and inserts the call's McpCall row in one transaction, under an advisory lock of the key:
+ * parallel calls of one key take turns here, so a burst can't pass the limit. Other keys don't wait.
+ * The spend cap is read before, outside the lock: it's workspace-wide, already approximate (cost lands at the end
+ * of a call), and a query on another connection while holding the lock could starve the pool and deadlock.
+ */
+async function admit(key: Key, tool: string, projectId: string | undefined) {
+	const base = { keyId: key.id, workspaceId: key.workspaceId, tool, projectId };
+	const overSpend = tool === 'ask' ? await spendCapError(key.workspaceId) : null;
+	return db.$transaction(async (tx) => {
+		await tx.$executeRaw`SELECT pg_advisory_xact_lock(${RATE_LIMIT_LOCK}::int, hashtext(${key.id}))`;
+		const limited = (await callLimitError(key, tool, tx)) ?? overSpend;
+		const call = await tx.mcpCall.create({ data: limited ? { ...base, ok: false, errorCode: 'RATE_LIMITED', durationMs: 0 } : base });
+		return { call, limited };
+	});
 }
 
 export type Usage = Awaited<ReturnType<typeof turnUsage>>;
 
 /** Runs one call of `key`: rate limit, then a McpCall row with tool, project, outcome, duration and LLM usage. Never content. */
 export async function logged<T>(key: Key, tool: string, projectId: string | undefined, fn: () => Promise<{ output: T; usage?: Usage }>) {
-	const base = { keyId: key.id, workspaceId: key.workspaceId, tool, projectId };
-	const limited = await rateLimitError(key, tool);
-	if (limited) {
-		await db.mcpCall.create({ data: { ...base, ok: false, errorCode: 'RATE_LIMITED', durationMs: 0 } });
-		throw new QueryError('RATE_LIMITED', limited);
-	}
-	const call = await db.mcpCall.create({ data: base });
+	const { call, limited } = await admit(key, tool, projectId);
+	if (limited) throw new QueryError('RATE_LIMITED', limited);
 	const started = performance.now();
 	const durationMs = () => Math.round(performance.now() - started);
 	try {
